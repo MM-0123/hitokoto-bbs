@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ひとこと掲示板</title>
+<title>みんなの掲示板</title>
 <style>
   body { font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif; background: #f5f5f4; color: #222; margin: 0; }
   main { max-width: 640px; margin: 0 auto; padding: 32px 16px 64px; }
@@ -20,12 +20,15 @@
   .meta { font-size: .8rem; color: #777; display: flex; justify-content: space-between; gap: 8px; }
   .name { font-weight: 600; color: #222; }
   .msg { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .error { color: #b91c1c; background: #fee2e2; border-radius: 6px; padding: 8px 12px; }
+  .link { background: none; color: #2563eb; padding: 0 6px; font-size: .85rem; }
+  .link:hover { background: none; text-decoration: underline; }
   .empty { color: #888; text-align: center; padding: 24px; }
 </style>
 </head>
 <body>
 <main>
-  <h1>ひとこと掲示板</h1>
+  <h1>みんなの掲示板</h1>
   <form id="form">
     <label>名前
       <input id="name" maxlength="30" required placeholder="例：たろう">
@@ -36,30 +39,59 @@
     <button type="submit">投稿する</button>
   </form>
 
-  <h2>投稿一覧</h2>
+  <h2>投稿一覧 <button type="button" id="reload" class="link">更新</button></h2>
+  <p id="status" class="error" hidden></p>
   <ul id="list"></ul>
 </main>
 
+<!-- バージョン固定 + SRI：CDN 側が改ざんされても読み込まれない -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"
+        integrity="sha384-FwcSWLQVADltHPNUvAcFYVAWQOxfo21+ooyn1d4/w2k41CctUzs4Fn9o3nO11RE7"
+        crossorigin="anonymous"></script>
 <script>
-  const KEY = 'bbs-posts';
-  const list = document.getElementById('list');
+  // ▼ Supabase の「Project Settings > API」の値を貼ってください
+  const SUPABASE_URL = 'https://zqxafnxayecntycqasfw.supabase.co';           // 例: https://xxxx.supabase.co
+  const SUPABASE_ANON_KEY = 'sb_publishable_UAdZVf5Jq0ajwkVU_GjmJA_IguaSz8f'; // 公開用の anon キー
 
-  function load() {
-    try { return JSON.parse(localStorage.getItem(KEY)) || []; }
-    catch { return []; }
+  const list = document.getElementById('list');
+  const statusEl = document.getElementById('status');
+  const NAME_MAX = 30, BODY_MAX = 500, LIST_LIMIT = 100;
+
+  // 秘密鍵の貼り間違い対策：service_role / sb_secret_ はブラウザに置くと全員に丸見えになる
+  function isSecretKey(key) {
+    if (key.startsWith('sb_secret_')) return true;
+    try {
+      const payload = JSON.parse(atob(key.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      return payload.role === 'service_role';
+    } catch { return false; }
   }
 
-  function render() {
-    const posts = load().sort((a, b) => b.at - a.at); // 新しい順
+  const configured = !SUPABASE_URL.startsWith('YOUR_') && !SUPABASE_ANON_KEY.startsWith('YOUR_');
+  const secretKeyUsed = configured && isSecretKey(SUPABASE_ANON_KEY);
+  const db = configured && !secretKeyUsed ? supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+
+  function setStatus(text) { statusEl.textContent = text; statusEl.hidden = !text; }
+
+  function renderEmpty(text) {
     list.textContent = '';
-    if (!posts.length) {
-      const li = document.createElement('li');
-      li.className = 'empty';
-      li.textContent = 'まだ投稿がありません';
-      list.append(li);
-      return;
-    }
-    for (const p of posts) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = text;
+    list.append(li);
+  }
+
+  async function load() {
+    if (!db) { renderEmpty(secretKeyUsed ? '秘密鍵が設定されています。anon（公開）キーに差し替えてください' : 'SUPABASE_URL と SUPABASE_ANON_KEY を設定してください'); return; }
+    const { data, error } = await db
+      .from('messages')
+      .select('id, name, body, created_at')
+      .order('created_at', { ascending: false }) // 新しい順
+      .limit(LIST_LIMIT);                        // 件数が増えても重くならないよう上限を付ける
+    if (error) { setStatus('読み込みに失敗しました。時間をおいて「更新」を押してください'); console.error(error); return; }
+    setStatus('');
+    if (!data.length) { renderEmpty('まだ投稿がありません'); return; }
+    list.textContent = '';
+    for (const p of data) {
       const li = document.createElement('li');
       const meta = document.createElement('div');
       meta.className = 'meta';
@@ -67,31 +99,37 @@
       name.className = 'name';
       name.textContent = p.name;
       const time = document.createElement('time');
-      time.textContent = new Date(p.at).toLocaleString('ja-JP');
+      time.textContent = new Date(p.created_at).toLocaleString('ja-JP');
       meta.append(name, time);
       const msg = document.createElement('p');
       msg.className = 'msg';
-      msg.textContent = p.message;
+      msg.textContent = p.body;
       li.append(meta, msg);
       list.append(li);
     }
   }
 
-  document.getElementById('form').addEventListener('submit', e => {
+  document.getElementById('form').addEventListener('submit', async e => {
     e.preventDefault();
-    const name = document.getElementById('name');
-    const message = document.getElementById('message');
-    const n = name.value.trim(), m = message.value.trim();
-    if (!n || !m) return;
-    const posts = load();
-    posts.push({ name: n, message: m, at: Date.now() });
-    localStorage.setItem(KEY, JSON.stringify(posts));
-    message.value = '';
-    render();
-    message.focus();
+    if (!db) { setStatus(secretKeyUsed ? '秘密鍵は使えません。anon キーにしてください' : '先に SUPABASE_URL と SUPABASE_ANON_KEY を設定してください'); return; }
+    const nameEl = document.getElementById('name');
+    const msgEl = document.getElementById('message');
+    const btn = e.target.querySelector('button');
+    const n = nameEl.value.trim(), m = msgEl.value.trim();
+    if (!n || !m) { setStatus('名前とメッセージを入力してください'); return; }
+    if (n.length > NAME_MAX || m.length > BODY_MAX) { setStatus(`長すぎます（名前${NAME_MAX}字・メッセージ${BODY_MAX}字まで）`); return; }
+    setStatus('');
+    btn.disabled = true;
+    const { error } = await db.from('messages').insert({ name: n, body: m });
+    btn.disabled = false;
+    if (error) { setStatus('投稿に失敗しました。時間をおいてもう一度お試しください'); console.error(error); return; }
+    msgEl.value = '';
+    await load();
+    msgEl.focus();
   });
 
-  render();
+  document.getElementById('reload').addEventListener('click', load);
+  load();
 </script>
 </body>
 </html>
